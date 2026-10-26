@@ -345,21 +345,54 @@
         }
 
         // ============================================
+        // Paged read of every chant row (fallback only — used until the
+        // get_chants_stats/get_daily_chants functions are deployed)
+        // ============================================
+        async function fetchAllChants(select, sinceIso) {
+            const pageSize = 1000;
+            const rows = [];
+            for (let from = 0; ; from += pageSize) {
+                let query = supabaseClient
+                    .from('chants')
+                    .select(select)
+                    .order('id')
+                    .range(from, from + pageSize - 1);
+                if (sinceIso) query = query.gte('created_at', sinceIso);
+                const { data, error } = await query;
+                if (error) throw error;
+                rows.push(...data);
+                if (data.length < pageSize) return rows;
+            }
+        }
+
+        // ============================================
         // Fetch Dashboard Data from Supabase
         // ============================================
         async function fetchDashboardData() {
             try {
                 const today = new Date().toISOString().split('T')[0];
 
-                // Fetch total stats
-                const { data: totalData, error: totalError } = await supabaseClient
-                    .from('chants')
-                    .select('name, chant_count');
-
-                if (totalError) throw totalError;
-
-                const totalChants = totalData.reduce((sum, row) => sum + row.chant_count, 0);
-                const totalDevotees = new Set(totalData.map(row => row.name)).size;
+                // Totals come from a Postgres aggregate (get_chants_stats). The REST API
+                // caps any response at 1000 rows, so summing rows in the browser froze the
+                // grand total at the first page once the table passed 1000 entries.
+                let stats;
+                try {
+                    const { data: statsData, error: statsError } = await supabaseClient.rpc('get_chants_stats');
+                    if (statsError) throw statsError;
+                    const row = Array.isArray(statsData) ? statsData[0] : statsData;
+                    stats = {
+                        totalChants: Number(row.total_chants || 0),
+                        totalDevotees: Number(row.total_devotees || 0)
+                    };
+                } catch (rpcError) {
+                    const rows = await fetchAllChants('name, chant_count');
+                    stats = {
+                        totalChants: rows.reduce((sum, row) => sum + row.chant_count, 0),
+                        totalDevotees: new Set(rows.map(row => row.name)).size
+                    };
+                }
+                const totalChants = stats.totalChants;
+                const totalDevotees = stats.totalDevotees;
 
                 // Fetch today's stats
                 const { data: todayData, error: todayError } = await supabaseClient
@@ -428,15 +461,26 @@
                     })
                 }));
 
-                // Fetch last 30 days for chart
-                const thirtyDaysAgo = new Date();
-                thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-                const { data: chartDataResult, error: chartError } = await supabaseClient
-                    .from('chants')
-                    .select('chant_count, created_at')
-                    .gte('created_at', thirtyDaysAgo.toISOString());
-
-                if (chartError) throw chartError;
+                // Last 30 days for chart (server-side daily totals; paged read until 008 is applied)
+                let dailyTotals;
+                try {
+                    const { data: dailyData, error: dailyError } = await supabaseClient
+                        .rpc('get_daily_chants', { p_days: 30 });
+                    if (dailyError) throw dailyError;
+                    dailyTotals = {};
+                    (dailyData || []).forEach(row => {
+                        dailyTotals[row.day] = Number(row.total || 0);
+                    });
+                } catch (rpcError) {
+                    const thirtyDaysAgo = new Date();
+                    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+                    const rows = await fetchAllChants('chant_count, created_at', thirtyDaysAgo.toISOString());
+                    dailyTotals = {};
+                    rows.forEach(row => {
+                        const day = row.created_at.split('T')[0];
+                        dailyTotals[day] = (dailyTotals[day] || 0) + row.chant_count;
+                    });
+                }
 
                 // Build chart data (last 30 days)
                 const labels = [];
@@ -449,10 +493,7 @@
                     const dateStr = date.toISOString().split('T')[0];
                     labels.push(dateStr);
 
-                    const dayTotal = chartDataResult
-                        .filter(row => row.created_at.split('T')[0] === dateStr)
-                        .reduce((sum, row) => sum + row.chant_count, 0);
-                    data.push(dayTotal);
+                    data.push(dailyTotals[dateStr] || 0);
                 }
 
                 // Calculate 7-day moving average
